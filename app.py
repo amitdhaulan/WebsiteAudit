@@ -17,11 +17,14 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import (
+    sync_playwright,
+    TimeoutError as PlaywrightTimeoutError,
+)
 
-# =====================================================
-# APPLICATION CONFIGURATION
-# =====================================================
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
 st.set_page_config(
     page_title="Web Application Health Auditor",
@@ -33,7 +36,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("WebsiteAudit")
 
 SCREENSHOT_DIR = Path("screenshots")
-SCREENSHOT_DIR.mkdir(exist_ok=True)
+SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 CHECKS = [
     ("Availability", "HTTP Status Healthy", "200-399"),
@@ -54,9 +57,9 @@ CHECKS = [
 ]
 
 
-# =====================================================
+# ============================================================
 # CHROMIUM INSTALLATION
-# =====================================================
+# ============================================================
 
 @st.cache_resource(show_spinner="Preparing Chromium...")
 def install_chromium():
@@ -85,9 +88,9 @@ def install_chromium():
         return False, str(exc)
 
 
-# =====================================================
-# ACCESS CONTROL
-# =====================================================
+# ============================================================
+# AUTHENTICATION
+# ============================================================
 
 def get_master_password():
     try:
@@ -106,9 +109,9 @@ def check_access():
         )
         st.stop()
 
-    if st.session_state.get("authenticated"):
+    if st.session_state.get("authenticated", False):
         with st.sidebar:
-            st.success("Authenticated")
+            st.success("Authenticated Session")
 
             if st.button("Log Out"):
                 st.session_state["authenticated"] = False
@@ -119,7 +122,7 @@ def check_access():
     attempts = st.session_state.get("failed_attempts", 0)
 
     if attempts >= 5:
-        st.error("Too many failed attempts in this session.")
+        st.error("Too many failed login attempts.")
         st.stop()
 
     st.title("🔒 Restricted Website Auditor")
@@ -130,7 +133,9 @@ def check_access():
             type="password",
         )
 
-        if st.form_submit_button("Unlock Service"):
+        submitted = st.form_submit_button("Unlock Service")
+
+        if submitted:
             if hmac.compare_digest(entered, expected):
                 st.session_state["authenticated"] = True
                 st.session_state["failed_attempts"] = 0
@@ -142,9 +147,9 @@ def check_access():
     st.stop()
 
 
-# =====================================================
+# ============================================================
 # URL VALIDATION
-# =====================================================
+# ============================================================
 
 def get_origin(url):
     parsed = urlparse(url)
@@ -172,12 +177,11 @@ def is_safe_url(url):
             return False, "Invalid hostname."
 
         if parsed.username or parsed.password:
-            return False, "Embedded credentials are blocked."
+            return False, "Embedded URL credentials are blocked."
 
         if parsed.port not in (None, 80, 443):
             return False, "Nonstandard ports are blocked."
 
-        # Restrict audits to explicitly authorized hosts.
         try:
             allowed_hosts = st.secrets.get(
                 "AUDITOR_ALLOWED_HOSTS",
@@ -196,7 +200,7 @@ def is_safe_url(url):
 
         if parsed.hostname.lower() not in allowed_hosts:
             return False, (
-                "Host is not in AUDITOR_ALLOWED_HOSTS."
+                "Host is not listed in AUDITOR_ALLOWED_HOSTS."
             )
 
         addresses = socket.getaddrinfo(
@@ -214,7 +218,7 @@ def is_safe_url(url):
             ip = ipaddress.ip_address(address[4][0])
 
             if not ip.is_global:
-                return False, "Non-public address blocked."
+                return False, "Non-public IP address blocked."
 
         return True, "OK"
 
@@ -222,9 +226,9 @@ def is_safe_url(url):
         return False, str(exc)
 
 
-# =====================================================
-# SCREENSHOT HANDLING
-# =====================================================
+# ============================================================
+# SCREENSHOTS
+# ============================================================
 
 def take_screenshot(page):
     if page is None:
@@ -248,13 +252,13 @@ def take_screenshot(page):
         return str(path)
 
     except Exception as exc:
-        logger.warning("Screenshot failed: %s", exc)
+        logger.warning("Screenshot unavailable: %s", exc)
         return "N/A"
 
 
-# =====================================================
+# ============================================================
 # BROWSER SETUP
-# =====================================================
+# ============================================================
 
 def create_browser(playwright):
     browser = playwright.chromium.launch(
@@ -306,8 +310,6 @@ def create_page(browser, target_url):
         ),
     )
 
-    # Same-origin restrictions are retained.
-    # This can block third-party CDN resources.
     allowed_origin = get_origin(target_url)
 
     def restrict_requests(route):
@@ -330,7 +332,7 @@ def create_page(browser, target_url):
             route.continue_()
 
         except Exception as exc:
-            logger.warning("Routing error: %s", exc)
+            logger.warning("Request routing error: %s", exc)
 
             try:
                 route.abort()
@@ -342,42 +344,50 @@ def create_page(browser, target_url):
     return context, page
 
 
-# =====================================================
-# DIAGNOSTIC TEST
-# =====================================================
+# ============================================================
+# NAVIGATION DIAGNOSTICS
+# ============================================================
 
 def test_navigation(url):
-    browser = None
-
     try:
         with sync_playwright() as playwright:
             browser = create_browser(playwright)
 
-            context, page = create_page(browser, url)
-
             try:
-                response = page.goto(
-                    url,
-                    wait_until="commit",
-                    timeout=30000,
-                )
+                context, page = create_page(browser, url)
 
-                logger.info("Navigation committed: %s", url)
+                try:
+                    response = page.goto(
+                        url,
+                        wait_until="commit",
+                        timeout=30000,
+                    )
 
-                return {
-                    "Success": True,
-                    "HTTP Status": (
-                        response.status if response else 0
-                    ),
-                    "URL": page.url,
-                    "Page Closed": page.is_closed(),
-                }
+                    logger.info(
+                        "Navigation committed: %s",
+                        url,
+                    )
+
+                    # FIX: page.evaluate() does not accept timeout.
+                    ready_state = page.evaluate(
+                        "() => document.readyState"
+                    )
+
+                    return {
+                        "Success": True,
+                        "HTTP Status": (
+                            response.status if response else 0
+                        ),
+                        "URL": page.url,
+                        "Document State": ready_state,
+                        "Page Closed": page.is_closed(),
+                    }
+
+                finally:
+                    context.close()
 
             finally:
-                try:
-                    context.close()
-                except Exception:
-                    pass
+                browser.close()
 
     except Exception as exc:
         logger.exception("Navigation diagnostic failed")
@@ -387,17 +397,10 @@ def test_navigation(url):
             "Error": str(exc),
         }
 
-    finally:
-        if browser:
-            try:
-                browser.close()
-            except Exception:
-                pass
 
-
-# =====================================================
+# ============================================================
 # AUDIT ENGINE
-# =====================================================
+# ============================================================
 
 def run_full_audit(
     url,
@@ -584,16 +587,14 @@ def run_full_audit(
 
             logger.info("Navigation committed: %s", url)
 
-            # Do not wait explicitly for domcontentloaded.
-            # Inspect document readiness instead.
             if page.is_closed():
                 raise RuntimeError(
                     "Page closed immediately after navigation."
                 )
 
+            # FIXED: Removed unsupported timeout argument.
             ready_state = page.evaluate(
-                "() => document.readyState",
-                timeout=5000,
+                "() => document.readyState"
             )
 
             logger.info(
@@ -607,7 +608,7 @@ def run_full_audit(
             )
 
             # =============================================
-            # AVAILABILITY
+            # HTTP STATUS
             # =============================================
 
             status = response.status if response else 0
@@ -635,7 +636,7 @@ def run_full_audit(
             )
 
             # =============================================
-            # LOGIN
+            # OPTIONAL LOGIN
             # =============================================
 
             if has_login:
@@ -1095,9 +1096,9 @@ def run_full_audit(
 
     fail_remaining("Check could not be completed.")
 
-    # =================================================
+    # =====================================================
     # REPORT GENERATION
-    # =================================================
+    # =====================================================
 
     df_results = pd.DataFrame(results)
 
@@ -1196,9 +1197,9 @@ def run_full_audit(
     return df_summary, df_results, df_errors, report
 
 
-# =====================================================
+# ============================================================
 # STREAMLIT DASHBOARD
-# =====================================================
+# ============================================================
 
 check_access()
 
@@ -1220,9 +1221,9 @@ st.info(
     "Only audit websites you own or are authorized to test."
 )
 
-# =====================================================
+# ============================================================
 # AUDIT FORM
-# =====================================================
+# ============================================================
 
 with st.form("audit_form"):
     col1, col2, col3 = st.columns(3)
@@ -1246,9 +1247,9 @@ with st.form("audit_form"):
         type="primary",
     )
 
-# =====================================================
-# DIAGNOSTICS
-# =====================================================
+# ============================================================
+# BROWSER DIAGNOSTICS
+# ============================================================
 
 with st.expander("🔧 Browser Diagnostics"):
     if st.button("Test Target Navigation"):
@@ -1262,9 +1263,9 @@ with st.expander("🔧 Browser Diagnostics"):
             result = test_navigation(diagnostic_url)
             st.json(result)
 
-# =====================================================
+# ============================================================
 # RUN AUDIT
-# =====================================================
+# ============================================================
 
 if submitted:
     target_url = target_url.strip()
@@ -1326,9 +1327,9 @@ if submitted:
             "Value",
         ].iloc[0]
 
-    # =================================================
+    # =====================================================
     # KPI METRICS
-    # =================================================
+    # =====================================================
 
     st.divider()
 
@@ -1354,9 +1355,9 @@ if submitted:
         summary_value("Checks Failed"),
     )
 
-    # =================================================
+    # =====================================================
     # CHARTS
-    # =================================================
+    # =====================================================
 
     st.subheader("📊 Audit Analytics")
 
@@ -1406,9 +1407,9 @@ if submitted:
             width="stretch",
         )
 
-    # =================================================
+    # =====================================================
     # TABLES
-    # =================================================
+    # =====================================================
 
     st.subheader("📋 Detailed Audit Results")
 
@@ -1426,9 +1427,9 @@ if submitted:
         hide_index=True,
     )
 
-    # =================================================
+    # =====================================================
     # SCREENSHOTS
-    # =================================================
+    # =====================================================
 
     failed_rows = df_results[
         df_results["Status"] == "Fail"
@@ -1462,9 +1463,9 @@ if submitted:
                             ),
                         )
 
-    # =================================================
+    # =====================================================
     # EXPORT REPORTS
-    # =================================================
+    # =====================================================
 
     st.divider()
     st.subheader("📥 Download Reports")
