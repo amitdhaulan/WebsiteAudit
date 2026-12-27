@@ -8,6 +8,7 @@ import socket
 import logging
 import ipaddress
 import subprocess
+import shutil
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime
@@ -358,7 +359,7 @@ def run_audit(url, username="", password="", progress=None):
                 pass
     for cat, name, expected in planned:
         if (cat, name) not in done:
-            record(cat, name, expected, "Not executed", False, "Audit interrupted", capture=False)
+            record(cat, name, expected, "Not executed", False, "Not assessed because Chromium closed unexpectedly", capture=False)
 
     df = pd.DataFrame(results)
     de = pd.DataFrame(errors, columns=["Error Type", "Detail"])
@@ -366,10 +367,11 @@ def run_audit(url, username="", password="", progress=None):
         de = pd.DataFrame([{"Error Type": "None", "Detail": "No granular errors"}])
     passed = int((df["Status"] == "Pass").sum())
     total = len(df)
-    score = round(passed / total * 100) if total else 0
+    interrupted = any(x["Actual Value"] == "Not executed" for x in results)
+    score = "N/A (incomplete)" if interrupted else (f"{round(passed / total * 100)}%" if total else "N/A")
     summary = {
         "Audit Timestamp": stamp, "Target URL": url, "Login Tested": "Yes" if has_login else "No",
-        "Overall Health Score (%)": f"{score}%", "Total Checks Run": total,
+        "Overall Health Score (%)": score, "Total Checks Run": total,
         "Checks Passed": passed, "Checks Failed": total - passed,
         "Total Load Time (s)": load_time if load_time is not None else "N/A",
         "Server TTFB (ms)": ttfb if ttfb is not None else "N/A",
@@ -403,6 +405,17 @@ with st.form("audit_form"):
     submitted = st.form_submit_button("Run Complete Health Audit", type="primary")
 
 with st.expander("Browser diagnostics"):
+    st.write({
+        "Fontconfig file exists": os.path.isfile("/etc/fonts/fonts.conf"),
+        "fc-match available": bool(shutil.which("fc-match")),
+        "FONTCONFIG_FILE": os.environ.get("FONTCONFIG_FILE"),
+    })
+    if shutil.which("fc-match"):
+        try:
+            fontcheck = subprocess.run(["fc-match", "sans-serif"], capture_output=True, text=True, timeout=5)
+            st.code((fontcheck.stdout or fontcheck.stderr)[:1000])
+        except Exception as exc:
+            st.warning(f"Fontconfig diagnostic: {exc}")
     if st.button("Test Target Navigation"):
         ok, reason = validate_url(url)
         st.json(diagnostic(url)) if ok else st.error(reason)
@@ -420,6 +433,8 @@ if submitted:
         failed = int((df["Status"] == "Fail").sum())
         status.update(label=f"Audit finished: {len(df)-failed} passed, {failed} failed", state="complete", expanded=False)
     vals = dict(zip(ds["Parameter"], ds["Value"]))
+    if "N/A (incomplete)" in str(vals["Overall Health Score (%)"]):
+        st.error("Browser terminated before the audit finished. Incomplete checks are not evidence of website failure. See diagnostics and Cloud logs.")
     k = st.columns(4)
     for col, label, value in zip(k, ["Health Score", "Checks", "Passed", "Failed"],
                                  [vals["Overall Health Score (%)"], vals["Total Checks Run"], vals["Checks Passed"], vals["Checks Failed"]]):
