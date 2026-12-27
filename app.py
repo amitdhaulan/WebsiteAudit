@@ -1,30 +1,27 @@
+import io
 import os
 import sys
-import io
 import time
 import hmac
 import socket
 import ipaddress
-import subprocess
 import logging
+import subprocess
 
 from pathlib import Path
 from uuid import uuid4
-from urllib.parse import urlparse
 from datetime import datetime
+from urllib.parse import urlparse
 
 import streamlit as st
 import pandas as pd
 import plotly.express as px
 
-from playwright.sync_api import (
-    sync_playwright,
-    TimeoutError as PlaywrightTimeoutError,
-)
+from playwright.sync_api import sync_playwright
 
-# ============================================================
+# =====================================================
 # APPLICATION CONFIGURATION
-# ============================================================
+# =====================================================
 
 st.set_page_config(
     page_title="Web Application Health Auditor",
@@ -36,9 +33,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("WebsiteAudit")
 
 SCREENSHOT_DIR = Path("screenshots")
-SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+SCREENSHOT_DIR.mkdir(exist_ok=True)
 
-STANDARD_CHECKS = [
+CHECKS = [
     ("Availability", "HTTP Status Healthy", "200-399"),
     ("Security & SEO", "HTTPS Protocol Active", "HTTPS"),
     ("Performance", "Total Load Time", "< 3 seconds"),
@@ -57,13 +54,12 @@ STANDARD_CHECKS = [
 ]
 
 
-# ============================================================
+# =====================================================
 # CHROMIUM INSTALLATION
-# ============================================================
+# =====================================================
 
 @st.cache_resource(show_spinner="Preparing Chromium...")
 def install_chromium():
-
     try:
         result = subprocess.run(
             [
@@ -82,43 +78,37 @@ def install_chromium():
         if result.returncode != 0:
             return False, result.stderr
 
-        return True, "Chromium headless shell ready."
+        return True, "Chromium ready."
 
     except Exception as exc:
         logger.exception("Chromium installation failed")
         return False, str(exc)
 
 
-# ============================================================
-# PASSWORD AUTHENTICATION
-# ============================================================
+# =====================================================
+# ACCESS CONTROL
+# =====================================================
 
 def get_master_password():
-
     try:
-        if "AUDITOR_MASTER_PASSWORD" in st.secrets:
-            return str(st.secrets["AUDITOR_MASTER_PASSWORD"])
+        return str(st.secrets["AUDITOR_MASTER_PASSWORD"])
     except Exception:
-        pass
-
-    return os.environ.get("AUDITOR_MASTER_PASSWORD")
+        return os.environ.get("AUDITOR_MASTER_PASSWORD")
 
 
 def check_access():
-
     expected = get_master_password()
 
     if not expected:
         st.error(
-            "AUDITOR_MASTER_PASSWORD is not configured. "
-            "Add it to Streamlit Secrets."
+            "Configure AUDITOR_MASTER_PASSWORD "
+            "in Streamlit Secrets."
         )
         st.stop()
 
-    if st.session_state.get("authenticated", False):
-
+    if st.session_state.get("authenticated"):
         with st.sidebar:
-            st.success("Authenticated Session")
+            st.success("Authenticated")
 
             if st.button("Log Out"):
                 st.session_state["authenticated"] = False
@@ -129,82 +119,34 @@ def check_access():
     attempts = st.session_state.get("failed_attempts", 0)
 
     if attempts >= 5:
-        st.error("Too many failed login attempts.")
+        st.error("Too many failed attempts in this session.")
         st.stop()
 
     st.title("🔒 Restricted Website Auditor")
 
     with st.form("login_form"):
-
         entered = st.text_input(
             "Master Password",
             type="password",
         )
 
-        submitted = st.form_submit_button("Unlock Service")
-
-        if submitted:
-
+        if st.form_submit_button("Unlock Service"):
             if hmac.compare_digest(entered, expected):
-
                 st.session_state["authenticated"] = True
                 st.session_state["failed_attempts"] = 0
                 st.rerun()
 
-            else:
-                st.session_state["failed_attempts"] = attempts + 1
-                st.error("Invalid password.")
+            st.session_state["failed_attempts"] = attempts + 1
+            st.error("Invalid password.")
 
     st.stop()
 
 
-# ============================================================
+# =====================================================
 # URL VALIDATION
-# ============================================================
-
-def is_safe_url(url):
-
-    try:
-        parsed = urlparse(url.strip())
-
-        if parsed.scheme not in ("http", "https"):
-            return False, "Only HTTP and HTTPS are supported."
-
-        if not parsed.hostname:
-            return False, "Invalid hostname."
-
-        if parsed.username or parsed.password:
-            return False, "URL credentials are not allowed."
-
-        if parsed.port not in (None, 80, 443):
-            return False, "Only standard ports are allowed."
-
-        addresses = socket.getaddrinfo(
-            parsed.hostname,
-            parsed.port or (
-                443 if parsed.scheme == "https" else 80
-            ),
-            type=socket.SOCK_STREAM,
-        )
-
-        if not addresses:
-            return False, "Hostname resolution failed."
-
-        for address in addresses:
-
-            ip = ipaddress.ip_address(address[4][0])
-
-            if not ip.is_global:
-                return False, "Non-public IP address blocked."
-
-        return True, "OK"
-
-    except Exception as exc:
-        return False, str(exc)
-
+# =====================================================
 
 def get_origin(url):
-
     parsed = urlparse(url)
 
     port = parsed.port
@@ -219,12 +161,72 @@ def get_origin(url):
     )
 
 
-# ============================================================
+def is_safe_url(url):
+    try:
+        parsed = urlparse(url.strip())
+
+        if parsed.scheme not in ("http", "https"):
+            return False, "Only HTTP/HTTPS URLs are supported."
+
+        if not parsed.hostname:
+            return False, "Invalid hostname."
+
+        if parsed.username or parsed.password:
+            return False, "Embedded credentials are blocked."
+
+        if parsed.port not in (None, 80, 443):
+            return False, "Nonstandard ports are blocked."
+
+        # Restrict audits to explicitly authorized hosts.
+        try:
+            allowed_hosts = st.secrets.get(
+                "AUDITOR_ALLOWED_HOSTS",
+                [],
+            )
+        except Exception:
+            allowed_hosts = []
+
+        if isinstance(allowed_hosts, str):
+            allowed_hosts = [allowed_hosts]
+
+        allowed_hosts = {
+            str(host).strip().lower()
+            for host in allowed_hosts
+        }
+
+        if parsed.hostname.lower() not in allowed_hosts:
+            return False, (
+                "Host is not in AUDITOR_ALLOWED_HOSTS."
+            )
+
+        addresses = socket.getaddrinfo(
+            parsed.hostname,
+            parsed.port or (
+                443 if parsed.scheme == "https" else 80
+            ),
+            type=socket.SOCK_STREAM,
+        )
+
+        if not addresses:
+            return False, "DNS resolution failed."
+
+        for address in addresses:
+            ip = ipaddress.ip_address(address[4][0])
+
+            if not ip.is_global:
+                return False, "Non-public address blocked."
+
+        return True, "OK"
+
+    except Exception as exc:
+        return False, str(exc)
+
+
+# =====================================================
 # SCREENSHOT HANDLING
-# ============================================================
+# =====================================================
 
-def take_screenshot(page, prefix="failure"):
-
+def take_screenshot(page):
     if page is None:
         return "N/A"
 
@@ -232,74 +234,170 @@ def take_screenshot(page, prefix="failure"):
         if page.is_closed():
             return "N/A"
 
-        filename = f"{prefix}_{uuid4().hex[:12]}.png"
-
-        path = SCREENSHOT_DIR / filename
+        path = SCREENSHOT_DIR / (
+            f"failure_{uuid4().hex[:12]}.png"
+        )
 
         page.screenshot(
             path=str(path),
             full_page=False,
-            timeout=5000,
+            timeout=4000,
             animations="disabled",
         )
 
         return str(path)
 
     except Exception as exc:
-        logger.warning("Screenshot unavailable: %s", exc)
+        logger.warning("Screenshot failed: %s", exc)
         return "N/A"
 
 
-# ============================================================
-# BROWSER DIAGNOSTIC
-# ============================================================
+# =====================================================
+# BROWSER SETUP
+# =====================================================
 
-def test_chromium():
+def create_browser(playwright):
+    browser = playwright.chromium.launch(
+        headless=True,
+        timeout=60000,
+        args=[
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ],
+    )
+
+    logger.info("Chromium launched successfully")
+
+    browser.on(
+        "disconnected",
+        lambda _: logger.warning(
+            "DIAGNOSTIC: Browser disconnected"
+        ),
+    )
+
+    return browser
+
+
+def create_page(browser, target_url):
+    context = browser.new_context(
+        viewport={"width": 1280, "height": 720},
+        device_scale_factor=1,
+        service_workers="block",
+        reduced_motion="reduce",
+    )
+
+    page = context.new_page()
+
+    page.set_default_timeout(8000)
+    page.set_default_navigation_timeout(30000)
+
+    page.on(
+        "crash",
+        lambda _: logger.error(
+            "DIAGNOSTIC: Page renderer crashed"
+        ),
+    )
+
+    page.on(
+        "close",
+        lambda _: logger.warning(
+            "DIAGNOSTIC: Page closed"
+        ),
+    )
+
+    # Same-origin restrictions are retained.
+    # This can block third-party CDN resources.
+    allowed_origin = get_origin(target_url)
+
+    def restrict_requests(route):
+        try:
+            request_url = route.request.url
+            parsed = urlparse(request_url)
+
+            if parsed.scheme in ("data", "blob"):
+                route.continue_()
+                return
+
+            if parsed.scheme not in ("http", "https"):
+                route.abort()
+                return
+
+            if get_origin(request_url) != allowed_origin:
+                route.abort()
+                return
+
+            route.continue_()
+
+        except Exception as exc:
+            logger.warning("Routing error: %s", exc)
+
+            try:
+                route.abort()
+            except Exception:
+                pass
+
+    context.route("**/*", restrict_requests)
+
+    return context, page
+
+
+# =====================================================
+# DIAGNOSTIC TEST
+# =====================================================
+
+def test_navigation(url):
+    browser = None
 
     try:
         with sync_playwright() as playwright:
+            browser = create_browser(playwright)
 
-            browser = playwright.chromium.launch(
-                headless=True,
-                timeout=60000,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
-            )
-
-            browser.on(
-                "disconnected",
-                lambda _: logger.error(
-                    "Diagnostic Chromium browser disconnected"
-                ),
-            )
+            context, page = create_page(browser, url)
 
             try:
-                page = browser.new_page()
-
-                page.goto(
-                    "about:blank",
-                    wait_until="load",
-                    timeout=15000,
+                response = page.goto(
+                    url,
+                    wait_until="commit",
+                    timeout=30000,
                 )
 
-                page.evaluate("() => document.readyState")
+                logger.info("Navigation committed: %s", url)
 
-                return True, "Chromium launched successfully."
+                return {
+                    "Success": True,
+                    "HTTP Status": (
+                        response.status if response else 0
+                    ),
+                    "URL": page.url,
+                    "Page Closed": page.is_closed(),
+                }
 
             finally:
-                browser.close()
+                try:
+                    context.close()
+                except Exception:
+                    pass
 
     except Exception as exc:
-        logger.exception("Chromium diagnostic failed")
-        return False, str(exc)
+        logger.exception("Navigation diagnostic failed")
+
+        return {
+            "Success": False,
+            "Error": str(exc),
+        }
+
+    finally:
+        if browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
 
-# ============================================================
+# =====================================================
 # AUDIT ENGINE
-# ============================================================
+# =====================================================
 
 def run_full_audit(
     url,
@@ -307,7 +405,6 @@ def run_full_audit(
     password="",
     progress_callback=None,
 ):
-
     results = []
     errors = []
     logs = []
@@ -318,10 +415,10 @@ def run_full_audit(
 
     has_login = bool(username and password)
 
-    planned_checks = list(STANDARD_CHECKS)
+    planned = list(CHECKS)
 
     if has_login:
-        planned_checks.insert(
+        planned.insert(
             2,
             (
                 "Availability",
@@ -335,30 +432,27 @@ def run_full_audit(
     console_errors = []
     network_errors = []
 
-    load_time = 0.0
-    ttfb = 0
-    page_weight = 0.0
+    load_time = None
+    ttfb = None
+    page_weight = None
 
     browser = None
     context = None
     page = None
 
     def log(message):
-
         logs.append(
             f"[{datetime.now().strftime('%H:%M:%S')}] "
             f"{message}"
         )
 
     def add_error(error_type, detail):
-
         errors.append({
             "Error Type": error_type,
             "Detail": str(detail),
         })
 
     def update(message):
-
         if progress_callback:
             try:
                 progress_callback(message)
@@ -372,9 +466,7 @@ def run_full_audit(
         actual,
         passed,
         details,
-        screenshot_page=None,
     ):
-
         key = (category, check)
 
         if key in completed:
@@ -387,10 +479,7 @@ def run_full_audit(
         screenshot = "N/A"
 
         if not passed:
-            screenshot = take_screenshot(
-                screenshot_page,
-                "failure",
-            )
+            screenshot = take_screenshot(page)
 
         results.append({
             "Timestamp": timestamp,
@@ -404,24 +493,15 @@ def run_full_audit(
             "Screenshot Path": screenshot,
         })
 
-        log(
-            f"{status}: {category} | {check} | "
-            f"{actual} | {details}"
-        )
+        log(f"{status}: {check}: {details}")
 
         update(
             f"{'✅' if passed else '❌'} "
-            f"{len(completed)}/{len(planned_checks)} "
+            f"{len(completed)}/{len(planned)} "
             f"{check}: {status}"
         )
 
-    def run_check(
-        category,
-        check,
-        threshold,
-        function,
-    ):
-
+    def run_check(category, check, threshold, function):
         try:
             passed, actual, details = function()
 
@@ -432,13 +512,11 @@ def run_full_audit(
                 actual,
                 bool(passed),
                 details,
-                page,
             )
 
         except Exception as exc:
-
             add_error(
-                "Check Execution Error",
+                "Check Error",
                 f"{check}: {exc}",
             )
 
@@ -449,15 +527,11 @@ def run_full_audit(
                 "Execution Error",
                 False,
                 str(exc),
-                page,
             )
 
     def fail_remaining(reason):
-
-        for category, check, threshold in planned_checks:
-
+        for category, check, threshold in planned:
             if (category, check) not in completed:
-
                 record(
                     category,
                     check,
@@ -465,224 +539,108 @@ def run_full_audit(
                     "Not executed",
                     False,
                     reason,
-                    None,
                 )
 
-    # ========================================================
-    # START PLAYWRIGHT
-    # ========================================================
-
     try:
-
         with sync_playwright() as playwright:
+            browser = create_browser(playwright)
 
-            update("Launching Chromium browser...")
-
-            browser = playwright.chromium.launch(
-                headless=True,
-                timeout=60000,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
-            )
-
-            logger.info("Chromium launched successfully")
-
-            browser.on(
-                "disconnected",
-                lambda _: logger.error(
-                    "Chromium browser disconnected"
-                ),
-            )
-
-            context = browser.new_context(
-                viewport={
-                    "width": 1280,
-                    "height": 720,
-                },
-                device_scale_factor=1,
-                ignore_https_errors=False,
-                service_workers="block",
-                reduced_motion="reduce",
-            )
-
-            page = context.new_page()
-
-            page.on(
-                "crash",
-                lambda _: logger.error(
-                    "Chromium page crashed"
-                ),
-            )
-
-            page.on(
-                "close",
-                lambda _: logger.warning(
-                    "Chromium page closed"
-                ),
-            )
-
-            page.set_default_timeout(10000)
-            page.set_default_navigation_timeout(30000)
-
-            # ------------------------------------------------
-            # REQUEST RESTRICTION
-            # ------------------------------------------------
-
-            allowed_origin = get_origin(url)
-
-            def restrict_requests(route):
-
-                try:
-                    request_url = route.request.url
-                    parsed = urlparse(request_url)
-
-                    if parsed.scheme in ("data", "blob"):
-                        route.continue_()
-                        return
-
-                    if parsed.scheme not in ("http", "https"):
-                        route.abort()
-                        return
-
-                    if get_origin(request_url) != allowed_origin:
-                        route.abort()
-                        return
-
-                    route.continue_()
-
-                except Exception as exc:
-
-                    logger.warning(
-                        "Request routing error: %s",
-                        exc,
-                    )
-
-                    try:
-                        route.abort()
-                    except Exception:
-                        pass
-
-            context.route("**/*", restrict_requests)
-
-            # ------------------------------------------------
-            # EVENT LISTENERS
-            # ------------------------------------------------
+            context, page = create_page(browser, url)
 
             page.on(
                 "pageerror",
-                lambda error: console_errors.append(str(error)),
+                lambda error: console_errors.append(
+                    str(error)
+                ),
             )
 
-            def console_listener(message):
-
+            def capture_console(message):
                 if message.type == "error":
                     console_errors.append(message.text)
 
-            page.on("console", console_listener)
+            page.on("console", capture_console)
 
-            def response_listener(response):
-
+            def capture_response(response):
                 if response.status >= 400:
-
                     network_errors.append(
                         f"HTTP {response.status}: {response.url}"
                     )
 
-            page.on("response", response_listener)
+            page.on("response", capture_response)
 
-            # ------------------------------------------------
+            # =============================================
             # NAVIGATION
-            # ------------------------------------------------
+            # =============================================
 
-            update("Loading website...")
+            update("Loading target website...")
 
             start = time.monotonic()
 
-            try:
-                response = page.goto(
-                    url,
-                    wait_until="commit",
-                    timeout=30000,
+            response = page.goto(
+                url,
+                wait_until="commit",
+                timeout=30000,
+            )
+
+            logger.info("Navigation committed: %s", url)
+
+            # Do not wait explicitly for domcontentloaded.
+            # Inspect document readiness instead.
+            if page.is_closed():
+                raise RuntimeError(
+                    "Page closed immediately after navigation."
                 )
 
-                logger.info(
-                    "Navigation committed: %s",
-                    url,
-                )
+            ready_state = page.evaluate(
+                "() => document.readyState",
+                timeout=5000,
+            )
 
-                try:
-                    page.wait_for_load_state(
-                        "domcontentloaded",
-                        timeout=15000,
-                    )
+            logger.info(
+                "Document ready state: %s",
+                ready_state,
+            )
 
-                except PlaywrightTimeoutError:
-                    logger.warning(
-                        "DOM content loading timed out"
-                    )
+            load_time = round(
+                time.monotonic() - start,
+                2,
+            )
 
-                if page.is_closed():
-                    raise RuntimeError(
-                        "Browser page closed during navigation"
-                    )
+            # =============================================
+            # AVAILABILITY
+            # =============================================
 
-                page.wait_for_timeout(1000)
-
-                load_time = round(
-                    time.monotonic() - start,
-                    2,
-                )
-
-            except Exception:
-                logger.exception(
-                    "Navigation failed for %s",
-                    url,
-                )
-                raise
-
-            # ------------------------------------------------
-            # HTTP STATUS
-            # ------------------------------------------------
-
-            http_status = response.status if response else 0
+            status = response.status if response else 0
 
             record(
                 "Availability",
                 "HTTP Status Healthy",
                 "200-399",
-                http_status,
-                200 <= http_status < 400,
-                f"HTTP status: {http_status}",
-                page,
+                status,
+                200 <= status < 400,
+                f"HTTP status: {status}",
             )
 
-            # ------------------------------------------------
+            # =============================================
             # HTTPS
-            # ------------------------------------------------
-
-            resolved_url = page.url
+            # =============================================
 
             record(
                 "Security & SEO",
                 "HTTPS Protocol Active",
                 "HTTPS",
-                resolved_url,
-                resolved_url.startswith("https://"),
-                f"Resolved URL: {resolved_url}",
-                page,
+                page.url,
+                page.url.startswith("https://"),
+                f"Resolved URL: {page.url}",
             )
 
-            # ------------------------------------------------
-            # OPTIONAL LOGIN
-            # ------------------------------------------------
+            # =============================================
+            # LOGIN
+            # =============================================
 
             if has_login:
 
                 def check_login():
-
                     before_url = page.url
 
                     user_field = page.locator(
@@ -700,39 +658,36 @@ def run_full_audit(
                         user_field.count() == 0
                         or password_field.count() == 0
                     ):
-
                         return (
                             False,
                             "Form missing",
-                            "Login fields not found.",
+                            "Login inputs not found.",
                         )
 
                     user_field.fill(username)
                     password_field.fill(password)
-
                     password_field.press("Enter")
 
-                    page.wait_for_timeout(2000)
+                    page.wait_for_timeout(1000)
 
-                    changed_url = page.url != before_url
+                    changed = page.url != before_url
 
-                    password_hidden = (
+                    hidden = (
                         page.locator(
                             "input[type='password']"
                         ).count() == 0
                     )
 
-                    login_ok = changed_url or password_hidden
+                    possible_success = changed or hidden
 
                     return (
-                        login_ok,
+                        possible_success,
                         page.url,
                         (
-                            "Possible login success. "
-                            "Application-specific verification "
-                            "is recommended."
-                            if login_ok
-                            else "Login could not be verified."
+                            "Possible login success; verify with "
+                            "an application-specific indicator."
+                            if possible_success
+                            else "Login not verified."
                         ),
                     )
 
@@ -743,17 +698,15 @@ def run_full_audit(
                     check_login,
                 )
 
-            # ------------------------------------------------
+            # =============================================
             # PERFORMANCE
-            # ------------------------------------------------
+            # =============================================
 
-            performance_available = False
+            metrics_available = False
 
             try:
-
                 metrics = page.evaluate(
                     """() => {
-
                         const nav =
                             performance.getEntriesByType(
                                 'navigation'
@@ -765,8 +718,8 @@ def run_full_audit(
                             );
 
                         const bytes = resources.reduce(
-                            (total, resource) =>
-                                total + (resource.transferSize || 0),
+                            (sum, resource) =>
+                                sum + (resource.transferSize || 0),
                             0
                         );
 
@@ -791,23 +744,20 @@ def run_full_audit(
                     2,
                 )
 
-                performance_available = True
+                metrics_available = True
 
             except Exception as exc:
-
-                add_error(
-                    "Performance Collection",
-                    str(exc),
-                )
+                add_error("Performance Error", str(exc))
 
             run_check(
                 "Performance",
                 "Total Load Time",
                 "< 3 seconds",
                 lambda: (
-                    load_time < 3,
+                    load_time is not None
+                    and load_time < 3,
                     f"{load_time}s",
-                    "Initial navigation and loading time.",
+                    "Time to navigation commit and readiness check.",
                 ),
             )
 
@@ -816,11 +766,10 @@ def run_full_audit(
                 "Server TTFB",
                 "< 800 ms",
                 lambda: (
-                    performance_available
+                    metrics_available
                     and 0 < ttfb < 800,
-                    f"{ttfb} ms" if performance_available
-                    else "Unavailable",
-                    "Navigation Timing API measurement.",
+                    ttfb if metrics_available else "Unavailable",
+                    "Navigation Timing API TTFB.",
                 ),
             )
 
@@ -829,21 +778,19 @@ def run_full_audit(
                 "Page Weight",
                 "< 5 MB",
                 lambda: (
-                    performance_available
+                    metrics_available
                     and page_weight < 5,
-                    f"{page_weight} MB"
-                    if performance_available
-                    else "Unavailable",
+                    page_weight
+                    if metrics_available else "Unavailable",
                     "Approximate reported transfer size.",
                 ),
             )
 
-            # ------------------------------------------------
+            # =============================================
             # HEADER
-            # ------------------------------------------------
+            # =============================================
 
             def check_header():
-
                 header = page.locator(
                     "header, nav, [role='banner']"
                 ).first
@@ -866,12 +813,11 @@ def run_full_audit(
                 check_header,
             )
 
-            # ------------------------------------------------
+            # =============================================
             # FOOTER
-            # ------------------------------------------------
+            # =============================================
 
             def check_footer():
-
                 footer = page.locator(
                     "footer, [role='contentinfo']"
                 ).first
@@ -894,36 +840,26 @@ def run_full_audit(
                 check_footer,
             )
 
-            # ------------------------------------------------
+            # =============================================
             # IMAGES
-            # ------------------------------------------------
+            # =============================================
 
             def check_images():
-
                 broken = page.evaluate(
-                    """() => {
-
-                        return Array.from(
-                            document.querySelectorAll('img')
-                        )
-                        .filter(img =>
-                            !img.complete ||
-                            img.naturalWidth === 0
-                        )
-                        .map(img =>
-                            img.currentSrc ||
-                            img.src ||
-                            'unknown'
-                        );
-                    }"""
+                    """() => Array.from(
+                        document.querySelectorAll('img')
+                    )
+                    .filter(img =>
+                        !img.complete ||
+                        img.naturalWidth === 0
+                    )
+                    .map(img =>
+                        img.currentSrc || img.src || 'unknown'
+                    )"""
                 )
 
                 for image in broken:
-
-                    add_error(
-                        "Broken Image",
-                        image,
-                    )
+                    add_error("Broken Image", image)
 
                 return (
                     len(broken) == 0,
@@ -938,22 +874,18 @@ def run_full_audit(
                 check_images,
             )
 
-            # ------------------------------------------------
+            # =============================================
             # MOBILE RESPONSIVENESS
-            # ------------------------------------------------
+            # =============================================
 
             def check_mobile():
-
-                original_viewport = page.viewport_size
+                original = page.viewport_size
 
                 try:
-
                     page.set_viewport_size({
                         "width": 375,
                         "height": 812,
                     })
-
-                    page.wait_for_timeout(500)
 
                     overflow = page.evaluate(
                         """() =>
@@ -964,14 +896,13 @@ def run_full_audit(
 
                     return (
                         not overflow,
-                        f"Overflow={overflow}",
+                        overflow,
                         "Mobile horizontal overflow checked.",
                     )
 
                 finally:
-
                     page.set_viewport_size(
-                        original_viewport or {
+                        original or {
                             "width": 1280,
                             "height": 720,
                         }
@@ -984,35 +915,30 @@ def run_full_audit(
                 check_mobile,
             )
 
-            # ------------------------------------------------
-            # BROKEN LINKS
-            # ------------------------------------------------
+            # =============================================
+            # LINKS
+            # =============================================
 
             def check_links():
-
                 links = page.evaluate(
-                    """() => {
-
-                        return Array.from(
-                            document.querySelectorAll('a[href]')
-                        )
-                        .map(a => a.href)
-                        .filter(h =>
-                            h.startsWith('http://') ||
-                            h.startsWith('https://')
-                        )
-                        .slice(0, 10);
-                    }"""
+                    """() => Array.from(
+                        document.querySelectorAll('a[href]')
+                    )
+                    .map(a => a.href)
+                    .filter(h =>
+                        h.startsWith('http://') ||
+                        h.startsWith('https://')
+                    )
+                    .slice(0, 10)"""
                 )
 
                 unique_links = list(dict.fromkeys(links))
 
-                broken_links = []
+                broken = []
                 checked = 0
 
                 for link in unique_links:
-
-                    if get_origin(link) != allowed_origin:
+                    if get_origin(link) != get_origin(url):
                         continue
 
                     valid, _ = is_safe_url(link)
@@ -1023,7 +949,6 @@ def run_full_audit(
                     checked += 1
 
                     try:
-
                         result = context.request.get(
                             link,
                             timeout=5000,
@@ -1031,27 +956,19 @@ def run_full_audit(
                         )
 
                         if result.status >= 400:
-
-                            broken_links.append(
+                            broken.append(
                                 f"HTTP {result.status}: {link}"
                             )
 
                     except Exception as exc:
+                        broken.append(f"{link}: {exc}")
 
-                        broken_links.append(
-                            f"{link}: {exc}"
-                        )
-
-                for link in broken_links:
-
-                    add_error(
-                        "Broken Link",
-                        link,
-                    )
+                for link in broken:
+                    add_error("Broken Link", link)
 
                 return (
-                    len(broken_links) == 0,
-                    f"{len(broken_links)}/{checked}",
+                    len(broken) == 0,
+                    f"{len(broken)}/{checked}",
                     f"{checked} same-origin links checked.",
                 )
 
@@ -1062,16 +979,12 @@ def run_full_audit(
                 check_links,
             )
 
-            # ------------------------------------------------
-            # JAVASCRIPT ERRORS
-            # ------------------------------------------------
+            # =============================================
+            # STABILITY
+            # =============================================
 
             for error in console_errors:
-
-                add_error(
-                    "JS Console Error",
-                    error,
-                )
+                add_error("JS Console Error", error)
 
             record(
                 "Stability",
@@ -1079,20 +992,11 @@ def run_full_audit(
                 "0 errors",
                 len(console_errors),
                 len(console_errors) == 0,
-                f"{len(console_errors)} console errors.",
-                page,
+                f"{len(console_errors)} JS errors.",
             )
 
-            # ------------------------------------------------
-            # NETWORK ERRORS
-            # ------------------------------------------------
-
             for error in network_errors:
-
-                add_error(
-                    "Failed Network Request",
-                    error,
-                )
+                add_error("Failed Network Request", error)
 
             record(
                 "Stability",
@@ -1101,20 +1005,18 @@ def run_full_audit(
                 len(network_errors),
                 len(network_errors) == 0,
                 f"{len(network_errors)} HTTP error responses.",
-                page,
             )
 
-            # ------------------------------------------------
-            # SEO TITLE
-            # ------------------------------------------------
+            # =============================================
+            # SEO
+            # =============================================
 
             def check_title():
-
                 title = page.title().strip()
 
                 return (
                     bool(title),
-                    title if title else "Empty",
+                    title or "Empty",
                     "Page title checked.",
                 )
 
@@ -1125,12 +1027,7 @@ def run_full_audit(
                 check_title,
             )
 
-            # ------------------------------------------------
-            # VIEWPORT META
-            # ------------------------------------------------
-
             def check_viewport():
-
                 exists = (
                     page.locator(
                         "meta[name='viewport']"
@@ -1150,20 +1047,19 @@ def run_full_audit(
                 check_viewport,
             )
 
-            # ------------------------------------------------
+            # =============================================
             # PAGE CONTENT
-            # ------------------------------------------------
+            # =============================================
 
             def check_content():
-
                 body = page.locator(
                     "body"
-                ).inner_text(timeout=10000).strip()
+                ).inner_text(timeout=8000).strip()
 
                 return (
                     bool(body),
                     f"{len(body)} characters",
-                    "Visible body text checked.",
+                    "Visible body content checked.",
                 )
 
             run_check(
@@ -1173,48 +1069,35 @@ def run_full_audit(
                 check_content,
             )
 
-            log("Audit completed.")
+            log("Audit checks completed.")
 
     except Exception as exc:
-
         logger.exception("Critical audit failure")
 
-        add_error(
-            "Critical Crash",
-            str(exc),
-        )
-
+        add_error("Critical Crash", str(exc))
         log(f"Critical failure: {exc}")
 
-        fail_remaining(
-            f"Audit interrupted: {exc}"
-        )
-
     finally:
+        # Prevent screenshot attempts after browser closure.
+        page = None
 
-        if context is not None:
-
+        if context:
             try:
                 context.close()
             except Exception:
                 pass
 
-        if browser is not None:
-
+        if browser:
             try:
                 browser.close()
             except Exception:
                 pass
 
-    # ========================================================
-    # COMPLETE MISSING CHECKS
-    # ========================================================
+    fail_remaining("Check could not be completed.")
 
-    fail_remaining("Check was not executed.")
-
-    # ========================================================
-    # DATAFRAMES
-    # ========================================================
+    # =================================================
+    # REPORT GENERATION
+    # =================================================
 
     df_results = pd.DataFrame(results)
 
@@ -1224,7 +1107,6 @@ def run_full_audit(
     )
 
     if df_errors.empty:
-
         df_errors = pd.DataFrame([
             {
                 "Error Type": "None",
@@ -1246,19 +1128,11 @@ def run_full_audit(
         passed / total * 100
     ) if total else 0
 
-    broken_images = sum(
-        item["Error Type"] == "Broken Image"
-        for item in errors
-    )
-
-    broken_links = sum(
-        item["Error Type"] == "Broken Link"
-        for item in errors
-    )
-
-    # ========================================================
-    # SUMMARY
-    # ========================================================
+    def error_count(error_type):
+        return sum(
+            item["Error Type"] == error_type
+            for item in errors
+        )
 
     summary = {
         "Parameter": [
@@ -1285,13 +1159,13 @@ def run_full_audit(
             total,
             passed,
             failed,
-            load_time,
-            ttfb,
-            page_weight,
+            load_time if load_time is not None else "N/A",
+            ttfb if ttfb is not None else "N/A",
+            page_weight if page_weight is not None else "N/A",
             len(console_errors),
             len(network_errors),
-            broken_images,
-            broken_links,
+            error_count("Broken Image"),
+            error_count("Broken Link"),
         ],
     }
 
@@ -1319,37 +1193,21 @@ def run_full_audit(
         "\n".join(logs),
     ])
 
-    return (
-        df_summary,
-        df_results,
-        df_errors,
-        report,
-    )
+    return df_summary, df_results, df_errors, report
 
 
-# ============================================================
-# ACCESS CONTROL
-# ============================================================
+# =====================================================
+# STREAMLIT DASHBOARD
+# =====================================================
 
 check_access()
-
-
-# ============================================================
-# CHROMIUM PREPARATION
-# ============================================================
 
 ready, message = install_chromium()
 
 if not ready:
-
     st.error("Chromium installation failed.")
     st.code(message)
     st.stop()
-
-
-# ============================================================
-# DASHBOARD
-# ============================================================
 
 st.title("🔍 Automated Web Application Health Auditor")
 
@@ -1362,33 +1220,16 @@ st.info(
     "Only audit websites you own or are authorized to test."
 )
 
-# ============================================================
-# BROWSER DIAGNOSTIC
-# ============================================================
-
-with st.expander("🔧 Chromium Diagnostics"):
-
-    if st.button("Test Chromium Browser"):
-
-        success, diagnostic_message = test_chromium()
-
-        if success:
-            st.success(diagnostic_message)
-        else:
-            st.error(diagnostic_message)
-
-
-# ============================================================
+# =====================================================
 # AUDIT FORM
-# ============================================================
+# =====================================================
 
 with st.form("audit_form"):
-
     col1, col2, col3 = st.columns(3)
 
     target_url = col1.text_input(
         "Target URL",
-        "https://example.com",
+        "https://amitdhaulan.github.io/GoogleBusiness/",
     )
 
     username = col2.text_input(
@@ -1405,40 +1246,50 @@ with st.form("audit_form"):
         type="primary",
     )
 
+# =====================================================
+# DIAGNOSTICS
+# =====================================================
 
-# ============================================================
+with st.expander("🔧 Browser Diagnostics"):
+    if st.button("Test Target Navigation"):
+        diagnostic_url = target_url.strip()
+
+        valid, reason = is_safe_url(diagnostic_url)
+
+        if not valid:
+            st.error(reason)
+        else:
+            result = test_navigation(diagnostic_url)
+            st.json(result)
+
+# =====================================================
 # RUN AUDIT
-# ============================================================
+# =====================================================
 
 if submitted:
-
     target_url = target_url.strip()
 
     if bool(username) != bool(password):
-
         st.error(
-            "Enter both username and password, "
+            "Provide both username and password, "
             "or leave both empty."
         )
-
         st.stop()
 
     valid, reason = is_safe_url(target_url)
 
     if not valid:
-
-        st.error(f"Invalid URL: {reason}")
+        st.error(f"Blocked URL: {reason}")
         st.stop()
 
-    total_planned = len(STANDARD_CHECKS) + (
+    total_planned = len(CHECKS) + (
         1 if username and password else 0
     )
 
     with st.status(
-        f"Running {total_planned} audit checks...",
+        f"Running {total_planned} checks...",
         expanded=True,
     ) as status:
-
         (
             df_summary,
             df_results,
@@ -1461,7 +1312,7 @@ if submitted:
 
         status.update(
             label=(
-                f"Audit Complete: "
+                f"Audit Finished: "
                 f"{passed_count} Passed, "
                 f"{failed_count} Failed"
             ),
@@ -1469,16 +1320,15 @@ if submitted:
             expanded=False,
         )
 
-    # ========================================================
-    # SUMMARY METRICS
-    # ========================================================
-
     def summary_value(name):
-
         return df_summary.loc[
             df_summary["Parameter"] == name,
             "Value",
         ].iloc[0]
+
+    # =================================================
+    # KPI METRICS
+    # =================================================
 
     st.divider()
 
@@ -1504,16 +1354,15 @@ if submitted:
         summary_value("Checks Failed"),
     )
 
-    # ========================================================
+    # =================================================
     # CHARTS
-    # ========================================================
+    # =================================================
 
     st.subheader("📊 Audit Analytics")
 
     chart1, chart2 = st.columns(2)
 
     with chart1:
-
         fig_pie = px.pie(
             df_results,
             names="Status",
@@ -1531,7 +1380,6 @@ if submitted:
         )
 
     with chart2:
-
         category_counts = (
             df_results.groupby(
                 ["Category", "Status"]
@@ -1558,9 +1406,9 @@ if submitted:
             width="stretch",
         )
 
-    # ========================================================
-    # RESULTS TABLE
-    # ========================================================
+    # =================================================
+    # TABLES
+    # =================================================
 
     st.subheader("📋 Detailed Audit Results")
 
@@ -1570,10 +1418,6 @@ if submitted:
         hide_index=True,
     )
 
-    # ========================================================
-    # ERROR TABLE
-    # ========================================================
-
     st.subheader("⚠️ Error Details")
 
     st.dataframe(
@@ -1582,43 +1426,34 @@ if submitted:
         hide_index=True,
     )
 
-    # ========================================================
-    # SCREENSHOT GALLERY
-    # ========================================================
+    # =================================================
+    # SCREENSHOTS
+    # =================================================
 
     failed_rows = df_results[
         df_results["Status"] == "Fail"
     ]
 
-    if not failed_rows.empty:
+    screenshot_rows = failed_rows[
+        failed_rows["Screenshot Path"] != "N/A"
+    ]
 
+    if not failed_rows.empty:
         st.subheader("📸 Failure Screenshots")
 
-        screenshot_rows = failed_rows[
-            failed_rows["Screenshot Path"] != "N/A"
-        ]
-
         if screenshot_rows.empty:
-
-            st.info(
-                "No screenshots available. "
-                "The browser may have closed or become unavailable."
-            )
+            st.info("No screenshots available.")
 
         else:
-
             columns = st.columns(2)
 
             for index, (_, row) in enumerate(
                 screenshot_rows.iterrows()
             ):
-
                 path = row["Screenshot Path"]
 
                 if os.path.exists(path):
-
                     with columns[index % 2]:
-
                         st.image(
                             path,
                             caption=(
@@ -1627,12 +1462,11 @@ if submitted:
                             ),
                         )
 
-    # ========================================================
+    # =================================================
     # EXPORT REPORTS
-    # ========================================================
+    # =================================================
 
     st.divider()
-
     st.subheader("📥 Download Reports")
 
     excel_buffer = io.BytesIO()
@@ -1641,7 +1475,6 @@ if submitted:
         excel_buffer,
         engine="openpyxl",
     ) as writer:
-
         df_summary.to_excel(
             writer,
             sheet_name="Summary",
@@ -1667,7 +1500,6 @@ if submitted:
     dl1, dl2 = st.columns(2)
 
     with dl1:
-
         st.download_button(
             "📊 Download Excel Report",
             data=excel_buffer.getvalue(),
@@ -1679,7 +1511,6 @@ if submitted:
         )
 
     with dl2:
-
         st.download_button(
             "📄 Download TXT Report",
             data=full_report,
