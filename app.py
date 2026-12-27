@@ -85,10 +85,22 @@ def is_safe_public_url(target_url):
 check_access()
 
 # --- 3. AUDIT ENGINE ---
-def take_screenshot(page, prefix):
-    path = f"screenshots/{prefix}_{int(time.time() * 1000)}.png"
-    page.screenshot(path=path, full_page=False)
-    return path
+def take_screenshot(page, path):
+    try:
+        if page is None or page.is_closed():
+            return "N/A"
+
+        page.screenshot(
+            path=path,
+            full_page=False,
+            timeout=10000
+        )
+
+        return path
+
+    except Exception as e:
+        print(f"Screenshot failed: {e}")
+        return "N/A"
 
 def run_full_audit(url, username, password, progress_callback=None):
     results = []
