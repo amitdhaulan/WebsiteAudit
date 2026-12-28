@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urldefrag
 
 import pandas as pd
 import plotly.express as px
@@ -47,6 +47,17 @@ def secret(name):
         return st.secrets.get(name)
     except Exception:
         return os.environ.get(name)
+
+def normalize_url(raw):
+    """Normalize customer input without relaxing destination restrictions."""
+    value = raw.strip()
+    if not value:
+        return value
+    # Only add HTTPS when the customer has not supplied a URL scheme.
+    if "://" not in value:
+        value = "https://" + value
+    # Fragments are browser-side identifiers and are not part of the audit target.
+    return urldefrag(value).url
 
 def public_url(url):
     try:
@@ -213,11 +224,15 @@ with st.sidebar.expander('Administrator diagnostics'):
             except Exception as exc:st.error(str(exc))
     elif entered:st.error('Invalid administrator password')
 with st.form('audit_form'):
-    url=st.text_input('Website URL',placeholder='https://example.com/').strip()
+    url=st.text_input('Website URL',placeholder='example.com or https://example.com/#about').strip()
     authorized=st.checkbox('I own or am authorized to audit this website')
     submitted=st.form_submit_button('Run Website Audit',type='primary')
 if submitted:
     if not authorized:st.error('Please confirm authorization.');st.stop()
+    normalized=normalize_url(url)
+    if normalized != url:
+        st.info('Using normalized URL: '+normalized)
+    url=normalized
     ok,message=public_url(url)
     if not ok:st.error(message);st.stop()
     now=time.monotonic()
