@@ -215,14 +215,16 @@ def audit(url):
 st.title('🔍 Website Health Audit')
 st.write('Enter a public HTTPS website address to check its availability, performance, layout and basic SEO signals.')
 st.warning('Use only websites you own or have permission to test. This build requires network-level SSRF protection before public deployment.')
-with st.sidebar.expander('Administrator diagnostics'):
-    entered=st.text_input('Administrator password',type='password')
-    admin=secret('AUDITOR_ADMIN_PASSWORD')
-    if admin and entered and hmac.compare_digest(entered,str(admin)):
-        if st.button('Check Fontconfig'):
-            try:st.success(fonts_ready())
-            except Exception as exc:st.error(str(exc))
-    elif entered:st.error('Invalid administrator password')
+
+#with st.sidebar.expander('Administrator diagnostics'):
+#   entered=st.text_input('Administrator password',type='password')
+#  admin=secret('AUDITOR_ADMIN_PASSWORD')
+# if admin and entered and hmac.compare_digest(entered,str(admin)):
+#    if st.button('Check Fontconfig'):
+#       try:st.success(fonts_ready())
+#      except Exception as exc:st.error(str(exc))
+#elif entered:st.error('Invalid administrator password')
+    
 with st.form('audit_form'):
     url=st.text_input('Website URL',placeholder='example.com or https://example.com/#about').strip()
     authorized=st.checkbox('I own or am authorized to audit this website')
