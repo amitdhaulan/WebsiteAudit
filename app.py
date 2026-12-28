@@ -302,7 +302,20 @@ if submit:
         col.metric(label, vals[label])
     st.dataframe(results, use_container_width=True, hide_index=True)
     st.subheader('Results by status')
-    st.plotly_chart(px.pie(results, names='Status'), use_container_width=True)
+    fig = px.pie(
+        results,
+        names='Status',
+        title='Website Audit Results',
+        color='Status',
+        color_discrete_map={
+            'Pass': '#2ECC71',
+            'Fail': '#E74C3C',
+            'Not assessed': '#95A5A6',
+        },
+        hole=0.35,
+    )
+    fig.update_traces(textinfo='percent+label', textposition='inside')
+    st.plotly_chart(fig, width='stretch')
     st.subheader('Errors')
     st.dataframe(errors, use_container_width=True, hide_index=True)
     for path in results.Screenshot:
