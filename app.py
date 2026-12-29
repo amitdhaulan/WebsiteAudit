@@ -10,6 +10,7 @@ import logging
 import ipaddress
 import subprocess
 import csv
+import traceback
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
@@ -43,7 +44,7 @@ CHECKS = [
     ("Availability", "Page Content Present", "Non-empty"),
 ]
 RESULT_COLUMNS = ["Timestamp", "Target URL", "Category", "Check", "Expected", "Actual", "Status", "Details", "Screenshot"]
-ERROR_COLUMNS = ["Error Type", "Detail"]
+ERROR_COLUMNS = ["Error Type", "Detail", "Traceback"]
 
 
 def normalize_url(raw):
@@ -122,11 +123,20 @@ def excel_report(summary, results, errors):
     checks = checks.merge(results[["Category", "Check", "Actual", "Status", "Details", "Screenshot"]], on=["Category", "Check"], how="left", validate="one_to_one")
     checks.insert(0, "Check #", range(1, len(checks) + 1))
     checks = checks.fillna("Not executed")
+    # Excel cells are limited to 32,767 characters. Split long tracebacks
+    # into numbered columns to retain the complete traceback.
+    excel_errors = errors.copy()
+    if "Traceback" in excel_errors.columns:
+        traces = excel_errors.pop("Traceback").fillna("").astype(str)
+        chunk_size = 30000
+        max_chunks = max(1, max((len(t) + chunk_size - 1) // chunk_size for t in traces) if len(traces) else 1)
+        for i in range(max_chunks):
+            excel_errors[f"Traceback Part {i + 1}"] = traces.map(lambda t, i=i: t[i * chunk_size:(i + 1) * chunk_size])
     sheets = [
         ("Summary", summary),
         ("All 15 Checks", checks),
         ("Detailed Audit Results", results),
-        ("Errors", errors),
+        ("Errors", excel_errors),
     ]
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         for name, df in sheets:
@@ -194,7 +204,7 @@ def audit(url):
             passed, actual, detail = fn()
             record(cat, name, expected, actual, passed, detail)
         except Exception as exc:
-            errors.append({"Error Type": "Check error", "Detail": name + ": " + str(exc)})
+            errors.append({"Error Type": "Check error", "Detail": name + ": " + str(exc), "Traceback": traceback.format_exc()})
             record(cat, name, expected, "Unavailable", None, str(exc))
 
     try:
@@ -236,7 +246,7 @@ def audit(url):
             checked("Layout & UI", "Footer Visible", "Visible", lambda: (page.locator("footer,[role=contentinfo]").first.is_visible(), "Checked", "Footer"))
             broken = page.evaluate("""() => [...document.images].filter(i=>!i.complete||i.naturalWidth===0).map(i=>i.src)""")
             record("Layout & UI", "All Images Loaded", "0 broken", len(broken), not broken)
-            errors.extend({"Error Type": "Broken image", "Detail": x} for x in broken)
+            errors.extend({"Error Type": "Broken image", "Detail": x, "Traceback": "N/A (observed issue, not a Python exception)"} for x in broken)
             page.set_viewport_size({"width": 375, "height": 812})
             overflow = page.evaluate("() => document.documentElement.scrollWidth > innerWidth")
             record("Layout & UI", "Mobile Responsive", "No overflow", overflow, not overflow, "Horizontal overflow check")
@@ -245,8 +255,8 @@ def audit(url):
             record("Navigation", "Sampled Links Healthy", "0 broken", len(links), None, "Links counted but not tested in public mode")
             record("Stability", "Zero JS Console Errors", "0 errors", len(js), not js)
             record("Stability", "Zero Failed Network Requests", "0 failures", len(http_errors), not http_errors, "Observed HTTP 4xx/5xx responses; blocked requests excluded")
-            errors.extend({"Error Type": "JS console", "Detail": x} for x in js)
-            errors.extend({"Error Type": "HTTP error", "Detail": x} for x in http_errors)
+            errors.extend({"Error Type": "JS console", "Detail": x, "Traceback": "N/A (browser console error, not a Python exception)"} for x in js)
+            errors.extend({"Error Type": "HTTP error", "Detail": x, "Traceback": "N/A (HTTP response error, not a Python exception)"} for x in http_errors)
             title = page.title().strip()
             record("Security & SEO", "Page Title Present", "Present", title or "Empty", bool(title))
             viewport = page.locator("meta[name='viewport']").count() > 0
@@ -255,7 +265,7 @@ def audit(url):
             record("Availability", "Page Content Present", "Non-empty", len(body), bool(body))
     except Exception as exc:
         logger.exception("Audit interrupted")
-        errors.append({"Error Type": "Audit interrupted", "Detail": str(exc)})
+        errors.append({"Error Type": "Audit interrupted", "Detail": str(exc), "Traceback": traceback.format_exc()})
     finally:
         page = None
         if context:
