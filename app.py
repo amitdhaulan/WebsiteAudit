@@ -1,20 +1,20 @@
-"""Website Health Auditor. Requires network egress protection against SSRF."""
+"""Website Health Auditor. Deploy behind network egress controls blocking internal and metadata IPs."""
+import csv
 import io
+import ipaddress
+import logging
 import os
 import re
+import shutil
+import socket
+import subprocess
 import sys
 import time
-import socket
-import shutil
-import logging
-import ipaddress
-import subprocess
-import csv
 import traceback
-from pathlib import Path
-from uuid import uuid4
 from datetime import datetime, timezone
-from urllib.parse import urlparse, urldefrag
+from pathlib import Path
+from urllib.parse import urldefrag, urlparse
+from uuid import uuid4
 
 import pandas as pd
 import plotly.express as px
@@ -25,7 +25,6 @@ st.set_page_config(page_title="Website Health Auditor", page_icon="🔍", layout
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("WebsiteAudit")
 Path("screenshots").mkdir(exist_ok=True)
-
 CHECKS = [
     ("Availability", "HTTP Status Healthy", "200-399"),
     ("Security & SEO", "HTTPS Protocol Active", "HTTPS"),
@@ -44,7 +43,11 @@ CHECKS = [
     ("Availability", "Page Content Present", "Non-empty"),
 ]
 RESULT_COLUMNS = ["Timestamp", "Target URL", "Category", "Check", "Expected", "Actual", "Status", "Details", "Screenshot"]
-ERROR_COLUMNS = ["Error Type", "Detail", "Traceback"]
+LOG_COLUMNS = ["Timestamp", "Level", "Event", "Details", "Traceback"]
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 def normalize_url(raw):
@@ -60,7 +63,7 @@ def public_url(url):
         if p.scheme != "https" or not p.hostname or p.port not in (None, 443) or p.username or p.password or p.fragment:
             return False, "Use a public HTTPS URL on port 443 without credentials or fragments."
         if len(url) > 2048 or not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}", p.hostname) or "." not in p.hostname:
-            return False, "Enter a valid public domain name, not an IP address."
+            return False, "Enter a valid public domain name."
         labels = p.hostname.split(".")
         if p.hostname.endswith(".") or ".." in p.hostname or any(not x or x.startswith("-") or x.endswith("-") for x in labels):
             return False, "Invalid hostname."
@@ -79,15 +82,14 @@ def fonts_ready():
     os.environ["FONTCONFIG_PATH"] = "/etc/fonts"
     result = subprocess.run(["fc-match", "sans-serif"], capture_output=True, text=True, timeout=10)
     if result.returncode or not result.stdout.strip():
-        raise RuntimeError("Fontconfig verification failed: " + result.stderr[-400:])
-    return result.stdout.strip()
+        raise RuntimeError("Fontconfig verification failed: " + result.stderr)
 
 
 @st.cache_resource(show_spinner="Preparing browser...")
 def install_browser():
     result = subprocess.run([sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"], capture_output=True, text=True, timeout=240)
     if result.returncode:
-        raise RuntimeError("Chromium installation failed: " + result.stderr[-1200:])
+        raise RuntimeError("Chromium installation failed: " + result.stderr)
     return True
 
 
@@ -102,122 +104,142 @@ def screenshot(page):
     return "N/A"
 
 
-def excel_safe(value):
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
-        if len(value) > 32767:
-            value = value[:32740] + " [TRUNCATED: Excel cell limit]"
-        if value.lstrip().startswith(("=", "+", "-", "@")):
-            value = "'" + value
+def safe_cell(value):
+    value = "" if value is None else str(value)
+    value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
+    if value.lstrip().startswith(("=", "+", "-", "@")):
+        value = "'" + value
     return value
 
 
-def excel_report(summary, results, errors):
-    """Export every check, its status, details, and all logged errors."""
-    from openpyxl.styles import Font, PatternFill, Alignment
+def split_long_fields(df, limit=30000):
+    """Keep full text across multiple Excel columns instead of truncating a cell."""
+    columns = {}
+    for name in df.columns:
+        values = [safe_cell(v) for v in df[name]]
+        max_parts = max([1] + [(len(v) + limit - 1) // limit for v in values])
+        for index in range(max_parts):
+            label = name if max_parts == 1 else f"{name} Part {index + 1}"
+            columns[label] = [v[index * limit:(index + 1) * limit] for v in values]
+    return pd.DataFrame(columns, index=df.index)
+
+
+def excel_report(summary, results, errors, logs):
+    from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
     out = io.BytesIO()
-    checks = pd.DataFrame(CHECKS, columns=["Category", "Check", "Expected"])
-    checks = checks.merge(results[["Category", "Check", "Actual", "Status", "Details", "Screenshot"]], on=["Category", "Check"], how="left", validate="one_to_one")
-    checks.insert(0, "Check #", range(1, len(checks) + 1))
-    checks = checks.fillna("Not executed")
-    # Excel cells are limited to 32,767 characters. Split long tracebacks
-    # into numbered columns to retain the complete traceback.
-    excel_errors = errors.copy()
-    if "Traceback" in excel_errors.columns:
-        traces = excel_errors.pop("Traceback").fillna("").astype(str)
-        chunk_size = 30000
-        max_chunks = max(1, max((len(t) + chunk_size - 1) // chunk_size for t in traces) if len(traces) else 1)
-        for i in range(max_chunks):
-            excel_errors[f"Traceback Part {i + 1}"] = traces.map(lambda t, i=i: t[i * chunk_size:(i + 1) * chunk_size])
     sheets = [
         ("Summary", summary),
-        ("All 15 Checks", checks),
-        ("Detailed Audit Results", results),
-        ("Errors", excel_errors),
+        ("All 15 Checks", results),
+        ("Errors", errors),
+        ("Execution Log", logs),
     ]
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
-        for name, df in sheets:
-            clean = df.copy()
-            for col in clean.columns:
-                clean[col] = clean[col].map(excel_safe)
-            clean.to_excel(writer, sheet_name=name, index=False)
-            ws = writer.sheets[name]
+        for title, frame in sheets:
+            clean = split_long_fields(frame)
+            clean.to_excel(writer, sheet_name=title, index=False)
+            ws = writer.sheets[title]
             ws.freeze_panes = "A2"
             ws.auto_filter.ref = ws.dimensions
             for cell in ws[1]:
                 cell.font = Font(bold=True, color="FFFFFF")
                 cell.fill = PatternFill("solid", fgColor="17365D")
-            for col_idx, col in enumerate(clean.columns, 1):
-                values = [len(str(col))] + [len(str(v).split("\n")[0]) for v in clean[col].head(150)]
-                ws.column_dimensions[get_column_letter(col_idx)].width = min(65, max(15, max(values) + 2))
+            for col_idx, name in enumerate(clean.columns, 1):
+                ws.column_dimensions[get_column_letter(col_idx)].width = min(65, max(16, len(name) + 3))
             for row in ws.iter_rows(min_row=2):
                 for cell in row:
                     cell.alignment = Alignment(vertical="top", wrap_text=True)
-                for cell in row:
                     if cell.value == "Pass":
                         cell.fill = PatternFill("solid", fgColor="D8F3DC")
-                    elif cell.value == "Fail":
+                    elif cell.value in ("Fail", "ERROR"):
                         cell.fill = PatternFill("solid", fgColor="FADBD8")
                     elif cell.value == "Not assessed":
                         cell.fill = PatternFill("solid", fgColor="E5E7EB")
     return out.getvalue()
 
 
-def txt_report(summary, results, errors):
-    """CSV-style quoting avoids pandas' display truncation; includes every row and field."""
-    output = io.StringIO(newline="")
-    def section(title, df):
-        output.write("\n" + "=" * 78 + "\n" + title + "\n" + "=" * 78 + "\n")
-        writer = csv.writer(output, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
-        writer.writerow(df.columns.tolist())
-        for row in df.itertuples(index=False, name=None):
-            writer.writerow(["" if pd.isna(v) else str(v) for v in row])
-    output.write("WEBSITE HEALTH AUDIT REPORT\n")
-    section("SUMMARY", summary)
-    section("ALL 15 CHECKS - COMPLETE RESULTS", results)
-    section("ALL ERRORS", errors)
-    output.write("\nNOTE: Screenshot paths refer to files on the audit server, not embedded images.\n")
-    return output.getvalue()
+def txt_report(summary, results, errors, logs):
+    out = io.StringIO(newline="")
+    out.write("WEBSITE HEALTH AUDIT - COMPLETE CAPTURED REPORT\n")
+    for heading, frame in [("SUMMARY", summary), ("ALL 15 CHECKS", results), ("ERRORS AND TRACEBACKS", errors), ("FULL EXECUTION LOG", logs)]:
+        out.write("\n" + "=" * 75 + "\n" + heading + "\n" + "=" * 75 + "\n")
+        writer = csv.writer(out, delimiter="\t", lineterminator="\n")
+        writer.writerow(frame.columns)
+        for row in frame.itertuples(index=False, name=None):
+            writer.writerow(["" if v is None else str(v) for v in row])
+    out.write("\nScreenshot references are server-side paths, not embedded image files.\n")
+    return out.getvalue()
 
 
 def audit(url):
-    rows, errors, completed = [], [], set()
+    rows, log_rows, error_rows, completed = [], [], [], set()
     page = context = browser = None
     js, http_errors = [], []
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    stamp = timestamp()
     host = urlparse(url).hostname
+
+    def event(level, name, details="", tb=""):
+        log_rows.append({"Timestamp": timestamp(), "Level": level, "Event": name, "Details": str(details), "Traceback": tb})
+
+    def issue(kind, details, tb=""):
+        error_rows.append({"Timestamp": timestamp(), "Error Type": kind, "Detail": str(details), "Traceback": tb})
+        event("ERROR", kind, details, tb)
 
     def record(cat, name, expected, actual, passed=None, details=""):
         if (cat, name) in completed:
             return
         completed.add((cat, name))
         status = "Not assessed" if passed is None else ("Pass" if passed else "Fail")
-        rows.append({"Timestamp": stamp, "Target URL": url, "Category": cat, "Check": name,
-                     "Expected": expected, "Actual": str(actual), "Status": status,
-                     "Details": str(details), "Screenshot": screenshot(page) if passed is False else "N/A"})
+        rows.append({"Timestamp": timestamp(), "Target URL": url, "Category": cat, "Check": name, "Expected": expected,
+                     "Actual": str(actual), "Status": status, "Details": str(details),
+                     "Screenshot": screenshot(page) if passed is False else "N/A"})
+        event("INFO" if status == "Pass" else "WARNING", "Check: " + name, f"Category={cat}; Expected={expected}; Actual={actual}; Status={status}; Details={details}")
 
     def checked(cat, name, expected, fn):
         try:
-            passed, actual, detail = fn()
-            record(cat, name, expected, actual, passed, detail)
+            passed, actual, details = fn()
+            record(cat, name, expected, actual, passed, details)
         except Exception as exc:
-            errors.append({"Error Type": "Check error", "Detail": name + ": " + str(exc), "Traceback": traceback.format_exc()})
+            issue("Check exception", name + ": " + str(exc), traceback.format_exc())
             record(cat, name, expected, "Unavailable", None, str(exc))
 
+    event("INFO", "Audit started", url)
     try:
+        event("INFO", "Checking Fontconfig")
         fonts_ready()
+        event("INFO", "Preparing Chromium")
         install_browser()
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
             context = browser.new_context(viewport={"width": 1280, "height": 720}, service_workers="block", accept_downloads=False)
             page = context.new_page()
             page.set_default_timeout(7000)
-            page.on("pageerror", lambda e: js.append(str(e)))
-            page.on("console", lambda m: js.append(m.text) if m.type == "error" else None)
-            page.on("response", lambda r: http_errors.append(f"{r.status}: {r.url}") if r.status >= 400 else None)
+
+            def on_js_error(error):
+                text = str(error)
+                js.append(text)
+                issue("Page JavaScript exception", text)
+
+            def on_console(message):
+                if message.type == "error":
+                    js.append(message.text)
+                    issue("Browser console error", message.text)
+
+            def on_response(response):
+                if response.status >= 400:
+                    text = f"HTTP {response.status}: {response.url}"
+                    http_errors.append(text)
+                    issue("HTTP response error", text)
+
+            def on_request_failed(request):
+                # Browser-level failure details, including blocked requests.
+                failure = request.failure
+                issue("Failed browser request", f"{request.method} {request.url}; failure={failure}")
+
+            page.on("pageerror", on_js_error)
+            page.on("console", on_console)
+            page.on("response", on_response)
+            page.on("requestfailed", on_request_failed)
 
             def guard(route):
                 req = route.request
@@ -227,9 +249,11 @@ def audit(url):
                 else:
                     route.abort()
             context.route("**/*", guard)
+            event("INFO", "Navigation started", url)
             started = time.monotonic()
             response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
             elapsed = round(time.monotonic() - started, 2)
+            event("INFO", "DOM ready", f"{elapsed} seconds; URL={page.url}")
             final = urlparse(page.url)
             if final.scheme != "https" or final.hostname != host:
                 raise RuntimeError("Navigation left the authorized HTTPS host.")
@@ -246,7 +270,8 @@ def audit(url):
             checked("Layout & UI", "Footer Visible", "Visible", lambda: (page.locator("footer,[role=contentinfo]").first.is_visible(), "Checked", "Footer"))
             broken = page.evaluate("""() => [...document.images].filter(i=>!i.complete||i.naturalWidth===0).map(i=>i.src)""")
             record("Layout & UI", "All Images Loaded", "0 broken", len(broken), not broken)
-            errors.extend({"Error Type": "Broken image", "Detail": x, "Traceback": "N/A (observed issue, not a Python exception)"} for x in broken)
+            for src in broken:
+                issue("Broken image", src)
             page.set_viewport_size({"width": 375, "height": 812})
             overflow = page.evaluate("() => document.documentElement.scrollWidth > innerWidth")
             record("Layout & UI", "Mobile Responsive", "No overflow", overflow, not overflow, "Horizontal overflow check")
@@ -254,9 +279,7 @@ def audit(url):
             links = page.evaluate("""() => [...document.querySelectorAll('a[href]')].map(a=>a.href).filter(x=>/^https?:/.test(x)).slice(0,10)""")
             record("Navigation", "Sampled Links Healthy", "0 broken", len(links), None, "Links counted but not tested in public mode")
             record("Stability", "Zero JS Console Errors", "0 errors", len(js), not js)
-            record("Stability", "Zero Failed Network Requests", "0 failures", len(http_errors), not http_errors, "Observed HTTP 4xx/5xx responses; blocked requests excluded")
-            errors.extend({"Error Type": "JS console", "Detail": x, "Traceback": "N/A (browser console error, not a Python exception)"} for x in js)
-            errors.extend({"Error Type": "HTTP error", "Detail": x, "Traceback": "N/A (HTTP response error, not a Python exception)"} for x in http_errors)
+            record("Stability", "Zero Failed Network Requests", "0 failures", len(http_errors), not http_errors, "HTTP 4xx/5xx responses observed; see error log for request failures")
             title = page.title().strip()
             record("Security & SEO", "Page Title Present", "Present", title or "Empty", bool(title))
             viewport = page.locator("meta[name='viewport']").count() > 0
@@ -265,48 +288,46 @@ def audit(url):
             record("Availability", "Page Content Present", "Non-empty", len(body), bool(body))
     except Exception as exc:
         logger.exception("Audit interrupted")
-        errors.append({"Error Type": "Audit interrupted", "Detail": str(exc), "Traceback": traceback.format_exc()})
+        issue("Audit interrupted", str(exc), traceback.format_exc())
     finally:
         page = None
         if context:
             try:
                 context.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                issue("Browser context cleanup", str(exc), traceback.format_exc())
         if browser:
             try:
                 browser.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                issue("Browser cleanup", str(exc), traceback.format_exc())
 
     for cat, name, expected in CHECKS:
         if (cat, name) not in completed:
-            record(cat, name, expected, "Not executed", None, "Audit interrupted")
-    # Ensure the exported results follow the fixed checklist order.
+            record(cat, name, expected, "Not executed", None, "Audit interrupted before this check")
     positions = {(cat, name): i for i, (cat, name, _) in enumerate(CHECKS)}
     rows.sort(key=lambda row: positions[(row["Category"], row["Check"])])
     results = pd.DataFrame(rows, columns=RESULT_COLUMNS)
-    errdf = pd.DataFrame(errors, columns=ERROR_COLUMNS)
     passed = int((results.Status == "Pass").sum())
     failed = int((results.Status == "Fail").sum())
     unknown = int((results.Status == "Not assessed").sum())
     assessed = passed + failed
     score = f"{round(passed / assessed * 100)}%" if assessed else "N/A"
-    summary = pd.DataFrame({"Parameter": ["Target", "Timestamp (UTC)", "Health Score", "Passed", "Failed", "Not assessed", "Assessed Checks", "Total Checks", "Scoring Method"],
-                            "Value": [url, stamp, score, passed, failed, unknown, assessed, len(results), "Passed / (Passed + Failed); unassessed excluded"]})
-    report = txt_report(summary, results, errdf)
-    return summary, results, errdf, report
+    summary = pd.DataFrame({"Parameter": ["Target", "Timestamp (UTC)", "Health Score", "Passed", "Failed", "Not assessed", "Assessed Checks", "Total Checks", "Captured Log Events", "Recorded Errors", "Scoring Method"],
+                            "Value": [url, stamp, score, passed, failed, unknown, assessed, len(results), len(log_rows) + 1, len(error_rows), "Passed / (Passed + Failed); unassessed excluded"]})
+    event("INFO", "Audit finished", f"Passed={passed}; Failed={failed}; Not assessed={unknown}; Score={score}")
+    errors = pd.DataFrame(error_rows, columns=["Timestamp", "Error Type", "Detail", "Traceback"])
+    logs = pd.DataFrame(log_rows, columns=LOG_COLUMNS)
+    return summary, results, errors, logs
 
 
 st.title("🔍 Website Health Audit")
 st.write("Enter a public HTTPS website address to check its availability, performance, layout and basic SEO signals.")
 st.warning("Use only websites you own or have permission to test. Network-level SSRF protection is required before public deployment.")
-
 with st.form("audit_form"):
     url = st.text_input("Website URL", placeholder="example.com or https://example.com/#about").strip()
     authorized = st.checkbox("I own or am authorized to audit this website")
     submitted = st.form_submit_button("Run Website Audit", type="primary")
-
 if submitted:
     if not authorized:
         st.error("Please confirm authorization.")
@@ -325,23 +346,24 @@ if submitted:
         st.stop()
     st.session_state.last_audit = now
     with st.spinner("Running audit..."):
-        summary, results, errors, report = audit(url)
+        summary, results, errors, logs = audit(url)
     vals = dict(zip(summary.Parameter, summary.Value))
     if int(vals["Not assessed"]) > 0:
         st.warning(f"Partial audit: {vals['Not assessed']} checks not assessed. Health Score uses assessed checks only.")
-    cols = st.columns(4)
-    for col, key in zip(cols, ("Health Score", "Passed", "Failed", "Not assessed")):
+    for col, key in zip(st.columns(4), ("Health Score", "Passed", "Failed", "Not assessed")):
         col.metric(key, vals[key])
-    st.subheader("Detailed Audit Results (all 15 checks)")
+    st.subheader("All 15 Audit Checks")
     st.dataframe(results, width="stretch", hide_index=True)
     fig = px.pie(results, names="Status", color="Status", hole=.35, title="Audit Results", color_discrete_map={"Pass": "#2ECC71", "Fail": "#E74C3C", "Not assessed": "#95A5A6"})
     fig.update_traces(textinfo="percent+label")
     st.plotly_chart(fig, width="stretch")
-    st.subheader("Errors")
+    st.subheader("Errors and Tracebacks")
     st.dataframe(errors, width="stretch", hide_index=True)
+    st.subheader("Captured Execution Log")
+    st.dataframe(logs, width="stretch", hide_index=True)
     for path in results.Screenshot:
         if path != "N/A" and os.path.isfile(path):
             st.image(path, caption="Failure screenshot")
-    st.subheader("Download Complete Audit Reports")
-    st.download_button("Download Excel (all checks)", excel_report(summary, results, errors), "website_audit.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    st.download_button("Download TXT (all checks)", report, "website_audit.txt", mime="text/plain")
+    st.subheader("Download Complete Reports")
+    st.download_button("Download Excel", excel_report(summary, results, errors, logs), "website_audit.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.download_button("Download TXT", txt_report(summary, results, errors, logs), "website_audit.txt", mime="text/plain")
